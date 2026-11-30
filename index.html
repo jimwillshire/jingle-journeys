@@ -186,7 +186,7 @@
   </header>
   <select class="routepick" id="scoreRoute" aria-label="Journey"></select>
   <div class="tabs">
-    <button id="tabTrip" class="on">Today</button>
+    <button id="tabTrip" class="on">This journey</button>
     <button id="tabSeason">All season</button>
   </div>
   <div class="board" id="board"></div>
@@ -238,7 +238,8 @@
   }
 
   // ---------- Remote ----------
-  let remoteRows = {};   // route -> [{trip_date, player, kind, n}]
+  let remoteRows = {};   // route -> [{trip_date, player, kind, n}] (season totals)
+  let remoteTaps = {};   // route -> [{id, player, kind, created_at}] (newest taps, for "This journey")
   const api = (path, opts = {}) => fetch(`${C.API_URL.replace(/\/$/, "")}/rest/v1/${path}`, {
     ...opts, headers: { apikey: C.API_KEY, ...(C.API_KEY.startsWith("eyJ") ? { Authorization: `Bearer ${C.API_KEY}` } : {}), "Content-Type": "application/json", ...(opts.headers || {}) }
   }).then(r => { if (!r.ok) throw new Error(r.status); return r; });
@@ -271,6 +272,8 @@
     for (const id of want) {
       const r = await api(`scores?route=eq.${encodeURIComponent(id)}&select=trip_date,player,kind,n`);
       remoteRows[id] = await r.json();
+      const t = await api(`taps?route=eq.${encodeURIComponent(id)}&select=id,player,kind,created_at&order=created_at.desc&limit=1000`);
+      remoteTaps[id] = await t.json();
     }
   }
   let syncError = null;
@@ -282,10 +285,36 @@
   window.addEventListener("online", sync);
 
   // ---------- Scores ----------
-  // Returns {player: {tree, wreath}} for a route, either today or the season.
+  // "This journey": everyone's taps on this route (all phones), from when the journey began.
+  const NEW_TRIP_GAP = 60 * 60 * 1000;   // over an hour with no taps on a route means a new trip
+  const START_ALLOWANCE = 15 * 60 * 1000; // count taps from 15 minutes before this phone pressed start
+  function journeyTaps(routeId) {
+    const gone = new Set(deletes.map(d => d.id)), seen = new Set(), all = [];
+    const mine = new Set(taps.map(t => t.id)); // taps made on this phone
+    [...(REMOTE ? remoteTaps[routeId] || [] : []), ...taps.filter(t => t.route === routeId)].forEach(t => {
+      if (gone.has(t.id) || seen.has(t.id)) return; seen.add(t.id);
+      all.push({ player: t.player, kind: t.kind, at: Date.parse(t.created_at), mine: mine.has(t.id) });
+    });
+    all.sort((a, b) => a.at - b.at);
+    let last = null; // when the most recent trip on this route began, worked out from the gaps between taps
+    all.forEach((t, i) => { if (i === 0 || t.at - all[i - 1].at > NEW_TRIP_GAP) last = t.at; });
+    const ses = state.session; // this phone's journey counts from when it pressed start, if that was in the last 3 hours
+    if (ses && ses.route === routeId && Date.now() - Date.parse(ses.start) < 3 * 60 * 60 * 1000) {
+      const start = Date.parse(ses.start);
+      // Other phones' taps count from 15 minutes earlier (whoever pressed start first); this phone's only from its own start.
+      return { from: start, list: all.filter(t => t.mine ? t.at >= start : t.at >= start - START_ALLOWANCE) };
+    }
+    return { from: last, list: last == null ? [] : all.filter(t => t.at >= last) };
+  }
+
+  // Returns {player: {tree, wreath}} for a route, either this journey or the season.
   function tally(routeId, scope) {
     const out = {}; C.PLAYERS.forEach(p => out[p.id] = { tree: 0, wreath: 0 });
-    const inScope = d => scope === "trip" ? d === today() : d >= C.SEASON_START;
+    if (scope === "trip") {
+      journeyTaps(routeId).list.forEach(t => { if (out[t.player]) out[t.player][t.kind]++; });
+      return out;
+    }
+    const inScope = d => d >= C.SEASON_START;
     if (REMOTE) {
       (remoteRows[routeId] || []).forEach(r => { if (inScope(r.trip_date) && out[r.player]) out[r.player][r.kind] += Number(r.n); });
       taps.forEach(t => { if (!t.synced && t.route === routeId && inScope(t.trip_date) && out[t.player]) out[t.player][t.kind]++; });
@@ -369,7 +398,7 @@
     const t = tally(state.scoreRoute, state.tab);
     const rows = C.PLAYERS.map(p => ({ p, s: t[p.id], pts: points(t[p.id]) })).sort((a, b) => b.pts - a.pts);
     if (!rows.some(r => r.pts)) {
-      $("board").innerHTML = `<div class="empty">No spots yet ${state.tab === "trip" ? "today" : "this season"}.<br>Eyes peeled! 👀</div>`;
+      $("board").innerHTML = `<div class="empty">No spots yet ${state.tab === "trip" ? "this journey" : "this season"}.<br>Eyes peeled! 👀</div>`;
     } else {
       const medals = ["🥇", "🥈", "🥉"]; let rank = 0, prev = null;
       $("board").innerHTML = rows.map((r, i) => {
@@ -384,7 +413,14 @@
     const season = new Date(C.SEASON_START + "T00:00:00").toLocaleDateString("en-GB", { day: "numeric", month: "long" });
     const pt = n => `${n} pt${n === 1 ? "" : "s"}`;
     $("scoreNote").textContent = (C.POINTS.tree === C.POINTS.wreath ? `Every tree and wreath: ${pt(C.POINTS.tree)}. ` : `Tree ${pt(C.POINTS.tree)} · Wreath ${pt(C.POINTS.wreath)}. `) +
-      (state.tab === "season" ? `Season counts from ${season}.` : "") + (REMOTE ? "" : " Showing this phone only.");
+      (state.tab === "season" ? `Season counts from ${season}.` : journeyNote(state.scoreRoute)) + (REMOTE ? "" : " Showing this phone only.");
+  }
+  function journeyNote(routeId) {
+    const { from } = journeyTaps(routeId);
+    if (from == null) return "";
+    const d = new Date(from), sameDay = d.toDateString() === new Date().toDateString();
+    const time = d.toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" });
+    return `This journey: from ${time}${sameDay ? " today" : ", " + d.toLocaleDateString("en-GB", { weekday: "long", day: "numeric", month: "long" })}.`;
   }
   $("scoreRoute").onchange = e => { state.scoreRoute = e.target.value; renderScores(); sync(); };
   $("tabTrip").onclick = () => { state.tab = "trip"; renderScores(); };
@@ -419,7 +455,7 @@
     }
   };
 
-  // Finish: show today's leaderboard for this journey; Back from there returns to the start.
+  // Finish: show this journey's leaderboard; Back from there returns to the start.
   $("finish").onclick = () => {
     state.tab = "trip"; state.scoreRoute = state.route;
     go("scores"); state.back = "who";
